@@ -1,0 +1,51 @@
+name: build ombak native (.exe)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - "scripts/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "build.rs"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ombak-native
+  cancel-in-progress: false
+
+jobs:
+  windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: bikin ikon
+        run: python scripts/make_icon.py
+      - name: build exe native
+        run: cargo build --release
+      - name: siapkan artifact
+        shell: pwsh
+        run: |
+          Copy-Item target/release/ombak.exe Ombak.exe
+          Get-Item Ombak.exe | Select-Object Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ombak-windows-exe
+          path: Ombak.exe
+      - name: terbitkan release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v0.2.0-${{ github.run_number }}
+          name: Ombak v0.2.0 native (build ${{ github.run_number }})
+          prerelease: false
+          make_latest: true
+          body: |
+            Ombak native Rust murni, tanpa WebView.
+            Login Spotify OAuth PKCE, Client ID punya pengguna.
+          files: Ombak.exe
