@@ -331,6 +331,12 @@ impl App {
         };
         app.refresh_sidebar();
         app.show_home();
+        match std::env::var("OMBAK_START").unwrap_or_default().as_str() {
+            "library" => app.show_library(),
+            "liked" => app.show_liked(),
+            "local" => app.show_local(),
+            _ => {}
+        }
         app.check_update();
         if logged_in {
             app.after_login();
@@ -840,7 +846,7 @@ impl App {
                     if let Some(tag) = body.get("tag_name").and_then(|v| v.as_str()) {
                         let build: u64 = tag.rsplit('-').next()
                             .and_then(|n| n.parse().ok()).unwrap_or(0);
-                        if build > 2 {
+                        if build > 3 {
                             let _ = tx.send(Msg::Update(format!(
                                 "Pembaruan tersedia: {tag} — github.com/epep32/Ombak/releases/latest")));
                         }
@@ -1111,7 +1117,7 @@ impl App {
                 Color32::from_rgb(44, 48, 62), Color32::from_rgb(50, 54, 42),
                 Color32::from_rgb(62, 52, 44),
             ];
-            let seed = url.bytes().fold((rect.min.x as usize) * 7 + (rect.min.y as usize) * 13,
+            let seed = url.bytes().fold((rect.min.x as usize) * 31 + (rect.min.y as usize) * 57,
                 |a, b| a + b as usize);
             p.rect_filled(rect, Rounding::same(rounding), tones[seed % tones.len()]);
             p.text(rect.center(), Align2::CENTER_CENTER, "♪",
@@ -1325,7 +1331,7 @@ impl App {
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, 48.0), Sense::click());
                     let hover = resp.hovered();
                     ui.painter().rect_filled(rect, Rounding::same(8.0),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, if hover { 34 } else { 20 }));
+                        if hover { Color32::from_rgb(52, 50, 54) } else { Color32::from_rgb(36, 34, 38) });
                     let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(48.0));
                     self.cover(ui, cover_rect, &card.image, 8.0);
                     let tx = rect.left() + 58.0;
