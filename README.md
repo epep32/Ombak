@@ -4,22 +4,43 @@ Pemutar Spotify desktop **native Rust murni** — UI egui di atas wgpu
 (GPU), **tanpa WebView/Tauri/Electron**. Dibuat dari nol.
 
 Tampilannya liquid glass mengikuti acuan client Spotify Rust modern:
-rail ikon ramping di kiri, search pill di tengah atas, greeting +
-filter pill, quick-pick chips, kartu cover besar, player bar bawah,
-lirik full-area, latar gradasi mengikuti warna cover album.
+rail ikon ramping di kiri (beranda), sidebar Library berlabel pas
+pustaka kebuka, search pill di tengah atas, greeting + filter pill,
+quick-pick chips rapat, baris kartu cover 7 sebaris, player bar
+ramping ikon saja, lirik full-area, latar gelap netral mengikuti
+warna cover album (diredam, bukan gradasi ngejreng).
 Kode dan isinya tulisan sendiri; tidak memakai kode/aset aplikasi lain.
 Aksen teal Arusin `#35c4b5`.
 
 ## Fitur
 
-- Beranda: greeting, quick-pick, baru diputar, lagu teratas, playlist
+- Beranda: greeting, quick-pick, dibuat untukmu, baru diputar, campuran
 - Pencarian lagu/album/playlist, pustaka (playlist + album tersimpan)
+- **Liked Songs** dan **Recents** beneran dari Spotify API
+- **Local Files**: daftar file audio di folder Music, klik dibuka di
+  pemutar bawaan
 - Detail playlist & album, klik lagu buat putar
-- Player bar: play/pause, next/prev, acak, ulang, seek, volume
+- Player bar: play/pause, next/prev, acak, ulang, seek, volume,
+  tombol suka (like/unlike beneran), cover besar sekali klik
+- **Antrean** (queue) dan **daftar perangkat Spotify Connect** +
+  pindah perangkat dari player bar
 - Lirik sinkron full-area dari [LRCLIB](https://lrclib.net)
   (Spotify API resmi tidak menyediakan lirik)
 - **Discord Rich Presence**: lagu yang diputar tampil di profil Discord
+- Cek pembaruan dari GitHub Releases pas aplikasi dibuka
 - Mode demo sebelum login, biar UI-nya bisa dilihat dulu
+
+Yang sengaja **tidak** ada, dan kenapa:
+
+- **Playback sendiri di dalam aplikasi** (tanpa perangkat Connect):
+  Spotify tidak menyediakan SDK playback native resmi; jalur yang
+  dipakai client tidak resmi adalah meniru protokol internal Spotify
+  (librespot dkk), itu melanggar ketentuan Spotify, jadi tidak dipakai.
+  Jalur resmi satu-satunya adalah Spotify Connect (Premium).
+- **Equalizer/efek audio**: karena audio diputar perangkat Connect,
+  Ombak tidak memegang audionya, jadi EQ tidak bisa berpengaruh apa-apa.
+  Slider EQ palsu tidak dibuat.
+- **Canvas/video, Spotify DJ, download offline**: tidak ada di API resmi.
 
 ## Login Spotify (resmi, OAuth PKCE)
 

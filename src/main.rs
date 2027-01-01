@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 const TEAL: Color32 = Color32::from_rgb(53, 196, 181);
 const TEAL_DARK: Color32 = Color32::from_rgb(6, 35, 31);
 const TEXT: Color32 = Color32::from_rgb(242, 244, 245);
-const MUTED: Color32 = Color32::from_rgba_premultiplied(180, 195, 195, 190);
+const MUTED: Color32 = Color32::from_rgba_premultiplied(168, 168, 172, 200);
 const VERSION: &str = "Ombak native v0.2.0";
 
 #[derive(Clone, Default)]
@@ -78,6 +78,9 @@ enum View {
     Search,
     Library,
     Detail,
+    Liked,
+    Recents,
+    Local,
 }
 
 enum Msg {
@@ -90,6 +93,10 @@ enum Msg {
     LoginDone(Result<(), String>),
     Me(String),
     Image { url: String, bytes: Vec<u8> },
+    Devices(Vec<(String, String, String, bool)>),
+    Queue(Vec<Track>),
+    LikedNow(bool),
+    Update(String),
     Toast(String),
 }
 
@@ -115,6 +122,22 @@ fn demo_playlists() -> Vec<(String, u32, Vec<(&'static str, &'static str, u64)>)
             ("Sesi Potret", "enau, Ari Lesmana", 228),
             ("Karena Kamu", "Geisha", 253),
             ("Cinderella", "Radja", 271),
+        ]),
+        ("Lagu Disukai".into(), 42, vec![
+            ("Cincin", "Hindia", 274),
+            ("Sisa Rasa", "Mahalini", 242),
+        ]),
+        ("Campuran Harian 01".into(), 30, vec![
+            ("Pura Pura Lupa", "Mahen", 261),
+            ("Waktu Yang Salah", "Fiersa Besari", 254),
+        ]),
+        ("Campuran Harian 02".into(), 30, vec![
+            ("Dehidrasi", "Hindia", 239),
+            ("Pesan Terakhir", "Lyodra", 246),
+        ]),
+        ("Temukan Mingguan".into(), 30, vec![
+            ("kids", "Hindia", 213),
+            ("Melukis Senja", "Budi Doremi", 231),
         ]),
     ]
 }
@@ -232,6 +255,13 @@ struct App {
     last_lyric_idx: i64,
     // pengaturan
     settings_open: bool,
+    liked_now: bool,
+    devices_open: bool,
+    devices: Vec<(String, String, String, bool)>,
+    queue_open: bool,
+    queue: Vec<Track>,
+    cover_open: bool,
+    update_label: String,
     cfg_client: String,
     cfg_discord: String,
     cfg_rpc: bool,
@@ -280,6 +310,13 @@ impl App {
             lyric_status: "Putar lagu, liriknya muncul di sini.".into(),
             last_lyric_idx: -1,
             settings_open: false,
+            liked_now: false,
+            devices_open: false,
+            devices: Vec::new(),
+            queue_open: false,
+            queue: Vec::new(),
+            cover_open: false,
+            update_label: String::new(),
             cfg_client,
             cfg_discord,
             cfg_rpc,
@@ -287,13 +324,14 @@ impl App {
             textures: HashMap::new(),
             img_pending: HashSet::new(),
             album_colors: [
-                Color32::from_rgb(10, 74, 70),
-                Color32::from_rgb(14, 44, 86),
-                Color32::from_rgb(64, 26, 96),
+                Color32::from_rgb(46, 30, 34),
+                Color32::from_rgb(26, 26, 30),
+                Color32::from_rgb(20, 20, 24),
             ],
         };
         app.refresh_sidebar();
         app.show_home();
+        app.check_update();
         if logged_in {
             app.after_login();
         }
@@ -364,11 +402,14 @@ impl App {
     fn show_home(&mut self) {
         self.view = View::Home;
         if !self.logged_in() {
+            let pls: Vec<Card> = demo_playlists().iter().enumerate().map(|(i, p)| Card {
+                title: p.0.clone(), sub: format!("{} lagu", p.1), image: String::new(), action: Action::Demo(i),
+            }).collect();
             self.sections = vec![
-                ("Dibuat untukmu".into(), demo_cards().into_iter().take(10).collect()),
-                ("Playlist demo".into(), demo_playlists().iter().enumerate().map(|(i, p)| Card {
-                    title: p.0.clone(), sub: format!("{} lagu", p.1), image: String::new(), action: Action::Demo(i),
-                }).collect()),
+                ("Dibuat untukmu".into(), demo_cards().into_iter().take(8).collect()),
+                ("Dibuat untukmu".into(), pls.clone()),
+                ("Baru diputar".into(), demo_cards().into_iter().skip(3).take(7).collect()),
+                ("Campuran teratasmu".into(), pls),
             ];
             return;
         }
@@ -610,6 +651,17 @@ impl App {
     }
 
     fn on_track_changed(&mut self, track: &Track) {
+        self.liked_now = false;
+        if self.logged_in() && !track.id.is_empty() {
+            let id = track.id.clone();
+            self.spawn(move |client, tx| {
+                if let Ok((_, body)) = client.request("GET", &format!("/v1/me/tracks/contains?ids={id}"), None) {
+                    let v = body.as_array().and_then(|a| a.first())
+                        .and_then(|x| x.as_bool()).unwrap_or(false);
+                    let _ = tx.send(Msg::LikedNow(v));
+                }
+            });
+        }
         self.load_lyrics(track.clone());
         let rpc = self.client.cfg.lock().unwrap().discord_rpc;
         if rpc {
@@ -662,6 +714,138 @@ impl App {
                     let _ = tx.send(Msg::Lyrics { track_id: track.id.clone(), lines, plain, found });
                 }
                 Err(e) => { let _ = tx.send(Msg::Toast(format!("Lirik gagal dimuat: {e}"))); }
+            }
+        });
+    }
+
+
+    fn show_track_list(&mut self, view: View, kind: &str, title: &str, path: &str) {
+        self.view = view;
+        if !self.logged_in() {
+            let tracks = demo_cards().into_iter().take(12).enumerate().map(|(j, c)| Track {
+                id: format!("demo-list-{j}"), name: c.title, artists: c.sub.clone(),
+                first_artist: c.sub, album: title.into(), duration_ms: 240_000,
+                ..Default::default()
+            }).collect();
+            self.detail = Some(Detail { kind: kind.into(), title: title.into(),
+                sub: "Mode demo — login buat data aslimu".into(), image: String::new(),
+                tracks, context_uri: String::new() });
+            return;
+        }
+        self.loading = true;
+        let (kind, title, path) = (kind.to_string(), title.to_string(), path.to_string());
+        self.spawn(move |client, tx| {
+            if let Ok((st, body)) = client.request("GET", &path, None) {
+                Self::api_toast(&tx, st);
+                let mut seen = HashSet::new();
+                let mut tracks = Vec::new();
+                for it in body.get("items").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+                    let t = it.get("track").cloned().unwrap_or(it);
+                    if t.is_null() { continue; }
+                    let tr = parse_track(&t);
+                    if seen.insert(tr.id.clone()) { tracks.push(tr); }
+                }
+                let sub = format!("{} lagu", tracks.len());
+                let _ = tx.send(Msg::Detail(Detail { kind, title, sub,
+                    image: tracks.first().map(|t| t.image.clone()).unwrap_or_default(),
+                    tracks, context_uri: String::new() }));
+            }
+        });
+    }
+
+    fn show_liked(&mut self) {
+        self.show_track_list(View::Liked, "Playlist", "Liked Songs", "/v1/me/tracks?limit=50");
+    }
+    fn show_recents(&mut self) {
+        self.show_track_list(View::Recents, "Riwayat", "Recents", "/v1/me/player/recently-played?limit=50");
+    }
+    fn show_local(&mut self) {
+        self.view = View::Local;
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+        let root = std::path::Path::new(&home).join("Music");
+        let mut tracks = Vec::new();
+        fn walk(dir: &std::path::Path, depth: u32, out: &mut Vec<Track>) {
+            if depth > 3 || out.len() >= 200 { return; }
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    let path = e.path();
+                    if path.is_dir() { walk(&path, depth + 1, out); continue; }
+                    let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("").to_lowercase();
+                    if ["mp3", "flac", "ogg", "wav", "m4a"].contains(&ext.as_str()) {
+                        out.push(Track {
+                            id: path.to_string_lossy().into(),
+                            name: path.file_stem().and_then(|x| x.to_str()).unwrap_or("").into(),
+                            artists: path.parent().and_then(|x| x.file_name())
+                                .and_then(|x| x.to_str()).unwrap_or("File lokal").into(),
+                            album: "Local Files".into(),
+                            uri: path.to_string_lossy().into(),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
+        walk(&root, 0, &mut tracks);
+        let sub = if tracks.is_empty() {
+            format!("Tidak ada file audio di {}", root.display())
+        } else {
+            format!("{} file di {} · klik buat buka di pemutar bawaan", tracks.len(), root.display())
+        };
+        self.detail = Some(Detail { kind: "Local Files".into(), title: "Local Files".into(),
+            sub, image: String::new(), tracks, context_uri: String::new() });
+    }
+
+    fn toggle_like(&mut self) {
+        let Some(t) = self.now.clone() else { self.toast("Belum ada lagu wok"); return; };
+        if t.id.is_empty() || !self.logged_in() { self.toast("Login Spotify dulu wok"); return; }
+        let method = if self.liked_now { "DELETE" } else { "PUT" };
+        self.liked_now = !self.liked_now;
+        self.player_cmd(method, format!("/v1/me/tracks?ids={}", t.id), None);
+    }
+
+    fn load_devices(&mut self) {
+        if !self.logged_in() { self.toast("Login Spotify dulu wok"); return; }
+        self.spawn(|client, tx| {
+            if let Ok((st, body)) = client.request("GET", "/v1/me/player/devices", None) {
+                Self::api_toast(&tx, st);
+                let list = body.get("devices").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+                    .iter().map(|d| (
+                        d.get("id").and_then(|v| v.as_str()).unwrap_or("").into(),
+                        d.get("name").and_then(|v| v.as_str()).unwrap_or("").into(),
+                        d.get("type").and_then(|v| v.as_str()).unwrap_or("").into(),
+                        d.get("is_active").and_then(|v| v.as_bool()).unwrap_or(false),
+                    )).collect();
+                let _ = tx.send(Msg::Devices(list));
+            }
+        });
+    }
+
+    fn load_queue(&mut self) {
+        if !self.logged_in() { self.toast("Login Spotify dulu wok"); return; }
+        self.spawn(|client, tx| {
+            if let Ok((st, body)) = client.request("GET", "/v1/me/player/queue", None) {
+                Self::api_toast(&tx, st);
+                let list = body.get("queue").and_then(|v| v.as_array()).cloned().unwrap_or_default()
+                    .iter().map(parse_track).collect();
+                let _ = tx.send(Msg::Queue(list));
+            }
+        });
+    }
+
+    fn check_update(&mut self) {
+        self.spawn(|_client, tx| {
+            let url = "https://api.github.com/repos/epep32/Ombak/releases/latest";
+            if let Ok(resp) = ureq::get(url).set("User-Agent", "ombak").call() {
+                if let Ok(body) = resp.into_json::<Value>() {
+                    if let Some(tag) = body.get("tag_name").and_then(|v| v.as_str()) {
+                        let build: u64 = tag.rsplit('-').next()
+                            .and_then(|n| n.parse().ok()).unwrap_or(0);
+                        if build > 2 {
+                            let _ = tx.send(Msg::Update(format!(
+                                "Pembaruan tersedia: {tag} — github.com/epep32/Ombak/releases/latest")));
+                        }
+                    }
+                }
             }
         });
     }
@@ -742,7 +926,6 @@ impl App {
                         self.request_image(&detail.image.clone());
                     }
                     self.detail = Some(detail);
-                    self.view = View::Detail;
                 }
                 Msg::Player(state) => {
                     if let Some((track, playing, progress, shuffle, repeat)) = state {
@@ -793,6 +976,10 @@ impl App {
                         self.textures.insert(url, tex);
                     }
                 }
+                Msg::Devices(list) => self.devices = list,
+                Msg::Queue(list) => self.queue = list,
+                Msg::LikedNow(v) => self.liked_now = v,
+                Msg::Update(label) => { self.update_label = label.clone(); self.toast(label); }
                 Msg::Toast(m) => self.toast(m),
             }
         }
@@ -810,12 +997,14 @@ fn dominant_colors(rgba: &image::RgbaImage) -> [Color32; 3] {
         e.0 += r; e.1 += g; e.2 += b; e.3 += 1;
     }
     let mut top: Vec<(u64, Color32)> = buckets.values().map(|&(r, g, b, n)| {
-        let boost = |v: u64| ((v / n.max(1)) as f32 * 0.62).min(255.0) as u8;
-        (n, Color32::from_rgb(boost(r), boost(g), boost(b)))
+        let (r, g, b) = (r / n.max(1), g / n.max(1), b / n.max(1));
+        let gray = (r + g + b) / 3;
+        let mix = |v: u64| (((v * 45 + gray * 55) / 100) as f32 * 0.55).min(120.0) as u8;
+        (n, Color32::from_rgb(mix(r), mix(g), mix(b)))
     }).collect();
     top.sort_by_key(|x| std::cmp::Reverse(x.0));
     if top.is_empty() {
-        return [Color32::from_rgb(10, 74, 70), Color32::from_rgb(14, 44, 86), Color32::from_rgb(64, 26, 96)];
+        return [Color32::from_rgb(46, 30, 34), Color32::from_rgb(26, 26, 30), Color32::from_rgb(20, 20, 24)];
     }
     [
         top[0].1,
@@ -832,13 +1021,13 @@ fn dominant_colors(rgba: &image::RgbaImage) -> [Color32; 3] {
 
 fn glass(alpha: u8) -> Frame {
     Frame::none()
-        .fill(Color32::from_rgba_unmultiplied(10, 14, 18, alpha))
-        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 46)))
-        .rounding(Rounding::same(20.0))
+        .fill(Color32::from_rgba_unmultiplied(16, 16, 19, alpha))
+        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 30)))
+        .rounding(Rounding::same(14.0))
         .inner_margin(egui::Margin::same(12.0))
         .shadow(egui::epaint::Shadow {
-            offset: Vec2::new(0.0, 12.0),
-            blur: 30.0,
+            offset: Vec2::new(0.0, 6.0),
+            blur: 18.0,
             spread: 0.0,
             color: Color32::from_black_alpha(90),
         })
@@ -873,7 +1062,7 @@ fn greeting() -> &'static str {
 impl App {
     fn paint_background(&self, painter: &egui::Painter, rect: Rect) {
         // latar full-bleed warna album, gelap di bawah (kayak acuan)
-        painter.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(16, 10, 14));
+        painter.rect_filled(rect, Rounding::ZERO, Color32::from_rgb(12, 12, 14));
         let blobs = [
             (Pos2::new(rect.left() + rect.width() * 0.30, rect.top() - rect.height() * 0.10), rect.width() * 0.62, self.album_colors[0]),
             (Pos2::new(rect.right() - rect.width() * 0.08, rect.top() + rect.height() * 0.16), rect.width() * 0.44, self.album_colors[2]),
@@ -882,7 +1071,7 @@ impl App {
         for (center, radius, color) in blobs {
             // radial gradient mesh: tengah berwarna, tepi transparan
             let mut mesh = egui::Mesh::default();
-            let center_color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 205);
+            let center_color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 150);
             let edge_color = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 0);
             mesh.colored_vertex(center, center_color);
             let segments = 56;
@@ -907,10 +1096,7 @@ impl App {
                 Rounding::ZERO,
                 Color32::from_black_alpha((t * 120.0) as u8));
         }
-        painter.rect_filled(
-            Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + rect.height() * 0.30)),
-            Rounding::ZERO,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 9));
+
     }
 
     fn cover(&mut self, ui: &mut egui::Ui, rect: Rect, url: &str, rounding: f32) {
@@ -919,22 +1105,18 @@ impl App {
             ui.put(rect, egui::Image::new((tex.id(), rect.size())).rounding(rounding));
         } else {
             let p = ui.painter();
-            p.rect_filled(rect, Rounding::same(rounding), Color32::from_rgb(20, 66, 62));
-            p.rect_stroke(rect, Rounding::same(rounding),
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 46)));
-            let mid = rect.center().y;
-            let amp = rect.height() * 0.10;
-            let mut prev: Option<Pos2> = None;
-            for i in 0..=40 {
-                let t = i as f32 / 40.0;
-                let x = rect.left() + rect.width() * (0.14 + 0.72 * t);
-                let y = mid + (t * std::f32::consts::TAU * 1.6).sin() * amp;
-                let pos = Pos2::new(x, y);
-                if let Some(prev) = prev {
-                    p.line_segment([prev, pos], Stroke::new(3.0, TEAL));
-                }
-                prev = Some(pos);
-            }
+            let tones = [
+                Color32::from_rgb(52, 44, 58), Color32::from_rgb(58, 46, 40),
+                Color32::from_rgb(40, 52, 54), Color32::from_rgb(56, 40, 46),
+                Color32::from_rgb(44, 48, 62), Color32::from_rgb(50, 54, 42),
+                Color32::from_rgb(62, 52, 44),
+            ];
+            let seed = url.bytes().fold((rect.min.x as usize) * 7 + (rect.min.y as usize) * 13,
+                |a, b| a + b as usize);
+            p.rect_filled(rect, Rounding::same(rounding), tones[seed % tones.len()]);
+            p.text(rect.center(), Align2::CENTER_CENTER, "♪",
+                FontId::proportional((rect.height() * 0.34).clamp(13.0, 44.0)),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 120));
         }
     }
 
@@ -980,7 +1162,7 @@ impl App {
                     View::Home => self.show_home(),
                     View::Library => self.show_library(),
                     View::Search => { let q = self.search.clone(); self.show_search(q); }
-                    View::Detail => {}
+                    _ => {}
                 }
             }
             // lagu disukai -> pustaka (hati kayak acuan)
@@ -991,8 +1173,8 @@ impl App {
             }
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, "♥",
                 FontId::proportional(17.0), Color32::from_rgb(240, 110, 140));
-            if resp.on_hover_text("Pustaka").clicked() {
-                self.show_library();
+            if resp.on_hover_text("Liked Songs").clicked() {
+                self.show_liked();
             }
             ui.add_space(12.0);
             ui.separator();
@@ -1035,6 +1217,101 @@ impl App {
         });
     }
 
+
+    /// Sidebar pustaka berlabel (kayak acuan pas Library kebuka):
+    /// nav berlabel, daftar tersimpan, pengaturan di bawah.
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Library").size(15.0).strong().color(TEXT));
+        ui.add_space(10.0);
+        let mut go: Option<View> = None;
+        let mut toast: Option<&str> = None;
+        for (view, icon, label) in [
+            (Some(View::Home), 0, "Home"),
+            (Some(View::Search), 1, "Search"),
+            (Some(View::Library), 2, "Your Library"),
+            (Some(View::Liked), 3, "Liked Songs"),
+            (Some(View::Recents), 4, "Recents"),
+            (Some(View::Local), 5, "Local Files"),
+        ] {
+            let active = view.as_ref() == Some(&self.view);
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+            if active || resp.hovered() {
+                ui.painter().rect_filled(rect, Rounding::same(7.0),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, if active { 36 } else { 18 }));
+            }
+            let c = Pos2::new(rect.left() + 14.0, rect.center().y);
+            if icon == 3 {
+                ui.painter().text(c, Align2::CENTER_CENTER, "♥", FontId::proportional(13.0),
+                    Color32::from_rgb(240, 110, 140));
+            } else if icon >= 4 {
+                ui.painter().circle_stroke(c, 6.5, Stroke::new(1.6, MUTED));
+                if icon == 4 {
+                    ui.painter().line_segment([c, Pos2::new(c.x, c.y - 4.5)], Stroke::new(1.6, MUTED));
+                    ui.painter().line_segment([c, Pos2::new(c.x + 3.5, c.y)], Stroke::new(1.6, MUTED));
+                }
+            } else {
+                draw_nav_icon(ui.painter(), c, icon, if active { TEXT } else { MUTED });
+            }
+            ui.painter().text(Pos2::new(rect.left() + 32.0, rect.center().y), Align2::LEFT_CENTER,
+                label, FontId::proportional(13.0), if active { TEXT } else { MUTED });
+            if resp.clicked() {
+                match view {
+                    Some(v) => go = Some(v),
+                    None => toast = Some("File lokal belum ada di Ombak wok"),
+                }
+            }
+        }
+        if let Some(m) = toast { self.toast(m); }
+        if let Some(view) = go {
+            match view {
+                View::Home => self.show_home(),
+                View::Library => self.show_library(),
+                View::Search => { let q = self.search.clone(); self.show_search(q); }
+                View::Liked => self.show_liked(),
+                View::Recents => self.show_recents(),
+                View::Local => self.show_local(),
+                View::Detail => {}
+            }
+        }
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("SAVED").size(10.5).strong().color(MUTED));
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new("+").size(15.0).color(MUTED));
+            });
+        });
+        ui.add_space(6.0);
+        let playlists = self.playlists.clone();
+        let mut clicked: Option<Action> = None;
+        let avail_h = (ui.available_height() - 46.0).max(60.0);
+        egui::ScrollArea::vertical().id_salt("sidebar-saved").max_height(avail_h).show(ui, |ui| {
+            for item in &playlists {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_filled(rect, Rounding::same(7.0),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 18));
+                }
+                let cover_rect = Rect::from_min_size(Pos2::new(rect.left() + 2.0, rect.top() + 4.0), Vec2::splat(26.0));
+                self.cover(ui, cover_rect, &item.image, 13.0);
+                ui.painter().text(Pos2::new(rect.left() + 38.0, rect.center().y), Align2::LEFT_CENTER,
+                    fit(&item.name, 22), FontId::proportional(12.5), TEXT);
+                if resp.clicked() { clicked = Some(item.action.clone()); }
+            }
+        });
+        if let Some(action) = clicked { self.open_action(action); }
+        ui.add_space(6.0);
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, Rounding::same(7.0),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 18));
+        }
+        ui.painter().text(Pos2::new(rect.left() + 14.0, rect.center().y), Align2::CENTER_CENTER,
+            "⚙", FontId::proportional(14.0), MUTED);
+        ui.painter().text(Pos2::new(rect.left() + 32.0, rect.center().y), Align2::LEFT_CENTER,
+            "Settings", FontId::proportional(13.0), MUTED);
+        if resp.clicked() { self.settings_open = true; }
+    }
+
     /// Quick-pick chips lebar (kayak acuan): cover kiri, judul/sub,
     /// tombol putar lingkaran kanan.
     fn quick_chips(&mut self, ui: &mut egui::Ui, cards: &[Card]) {
@@ -1045,22 +1322,20 @@ impl App {
         for row in cards.iter().take(8).collect::<Vec<_>>().chunks(cols) {
             ui.horizontal(|ui| {
                 for card in row {
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, 62.0), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(chip_w, 48.0), Sense::click());
                     let hover = resp.hovered();
-                    ui.painter().rect_filled(rect, Rounding::same(13.0),
-                        Color32::from_rgba_unmultiplied(8, 12, 16, if hover { 120 } else { 88 }));
-                    ui.painter().rect_stroke(rect, Rounding::same(13.0),
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 44)));
-                    let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(62.0));
-                    self.cover(ui, cover_rect, &card.image, 13.0);
-                    let tx = rect.left() + 74.0;
-                    let tw = ((chip_w - 128.0) / 7.5) as usize;
-                    ui.painter().text(Pos2::new(tx, rect.top() + 13.0), Align2::LEFT_TOP,
-                        fit(&card.title, tw.max(8)), FontId::proportional(14.0), TEXT);
-                    ui.painter().text(Pos2::new(tx, rect.top() + 34.0), Align2::LEFT_TOP,
-                        fit(&card.sub, tw.max(8)), FontId::proportional(12.0), MUTED);
-                    let fab = Pos2::new(rect.right() - 26.0, rect.center().y);
-                    ui.painter().circle_filled(fab, 16.0,
+                    ui.painter().rect_filled(rect, Rounding::same(8.0),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, if hover { 34 } else { 20 }));
+                    let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(48.0));
+                    self.cover(ui, cover_rect, &card.image, 8.0);
+                    let tx = rect.left() + 58.0;
+                    let tw = ((chip_w - 104.0) / 6.8) as usize;
+                    ui.painter().text(Pos2::new(tx, rect.top() + 8.0), Align2::LEFT_TOP,
+                        fit(&card.title, tw.max(8)), FontId::proportional(12.5), TEXT);
+                    ui.painter().text(Pos2::new(tx, rect.top() + 26.0), Align2::LEFT_TOP,
+                        fit(&card.sub, tw.max(8)), FontId::proportional(11.0), MUTED);
+                    let fab = Pos2::new(rect.right() - 22.0, rect.center().y);
+                    ui.painter().circle_filled(fab, 13.0,
                         Color32::from_rgba_unmultiplied(255, 255, 255, if hover { 235 } else { 190 }));
                     ui.painter().add(egui::Shape::convex_polygon(
                         vec![
@@ -1075,7 +1350,7 @@ impl App {
                     ui.add_space(gap - 8.0);
                 }
             });
-            ui.add_space(10.0);
+            ui.add_space(8.0);
         }
         if let Some(action) = clicked {
             self.open_action(action);
@@ -1089,22 +1364,22 @@ impl App {
             ui.label(RichText::new("Kosong di sini.").color(MUTED));
             return;
         }
-        let card_w = 168.0;
-        let cols = ((ui.available_width() + 16.0) / (card_w + 16.0)).floor().max(1.0) as usize;
+        let cols = if ui.available_width() > 900.0 { 7 } else if ui.available_width() > 640.0 { 5 } else { 3 };
+        let card_w = (ui.available_width() - 14.0 * (cols as f32 - 1.0)) / cols as f32;
         let mut clicked: Option<Action> = None;
         for row in cards.chunks(cols) {
             ui.horizontal(|ui| {
                 for card in row {
                     let (rect, resp) = ui.allocate_exact_size(
-                        Vec2::new(card_w, card_w + 52.0), Sense::click());
+                        Vec2::new(card_w, card_w + 42.0), Sense::click());
                     let hover = resp.hovered();
                     let cover_rect = Rect::from_min_size(rect.min, Vec2::splat(card_w));
-                    self.cover(ui, cover_rect, &card.image, 16.0);
+                    self.cover(ui, cover_rect, &card.image, 8.0);
                     if hover {
-                        ui.painter().rect_stroke(cover_rect, Rounding::same(16.0),
+                        ui.painter().rect_stroke(cover_rect, Rounding::same(8.0),
                             Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 120)));
-                        let fab = Pos2::new(rect.right() - 30.0, rect.top() + card_w - 30.0);
-                        ui.painter().circle_filled(fab, 21.0, Color32::WHITE);
+                        let fab = Pos2::new(rect.right() - 24.0, rect.top() + card_w - 24.0);
+                        ui.painter().circle_filled(fab, 16.0, Color32::WHITE);
                         ui.painter().add(egui::Shape::convex_polygon(
                             vec![
                                 Pos2::new(fab.x - 6.0, fab.y - 9.0),
@@ -1113,17 +1388,18 @@ impl App {
                             ],
                             Color32::BLACK, Stroke::NONE));
                     }
-                    ui.painter().text(Pos2::new(rect.left() + 2.0, rect.top() + card_w + 8.0),
-                        Align2::LEFT_TOP, fit(&card.title, 22), FontId::proportional(14.5), TEXT);
-                    ui.painter().text(Pos2::new(rect.left() + 2.0, rect.top() + card_w + 29.0),
-                        Align2::LEFT_TOP, fit(&card.sub, 26), FontId::proportional(12.5), MUTED);
+                    let tw = ((card_w - 4.0) / 6.4) as usize;
+                    ui.painter().text(Pos2::new(rect.left() + 1.0, rect.top() + card_w + 6.0),
+                        Align2::LEFT_TOP, fit(&card.title, tw.max(8)), FontId::proportional(12.5), TEXT);
+                    ui.painter().text(Pos2::new(rect.left() + 1.0, rect.top() + card_w + 23.0),
+                        Align2::LEFT_TOP, fit(&card.sub, tw.max(8)), FontId::proportional(11.0), MUTED);
                     if resp.clicked() {
                         clicked = Some(card.action.clone());
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
                 }
             });
-            ui.add_space(14.0);
+            ui.add_space(10.0);
         }
         if let Some(action) = clicked {
             self.open_action(action);
@@ -1166,11 +1442,34 @@ impl App {
             }
         }
         if let Some(t) = clicked {
-            self.play_track(t.uri.clone(), context.to_string());
+            if t.uri.contains("://") || t.uri.is_empty() || !std::path::Path::new(&t.uri).exists() {
+                self.play_track(t.uri.clone(), context.to_string());
+            } else {
+                #[cfg(windows)]
+                let _ = std::process::Command::new("cmd").args(["/C", "start", "", &t.uri]).spawn();
+                #[cfg(not(windows))]
+                let _ = std::process::Command::new("xdg-open").arg(&t.uri).spawn();
+                self.toast("Dibuka di pemutar bawaan wok");
+            }
         }
     }
 
     fn main_panel(&mut self, ui: &mut egui::Ui) {
+        if self.cover_open {
+            if let Some(t) = self.now.clone() {
+                ui.vertical_centered(|ui| {
+                    let size = (ui.available_height() - 90.0).clamp(220.0, 560.0);
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
+                    self.cover(ui, rect, &t.image, 12.0);
+                    if resp.clicked() { self.cover_open = false; }
+                    ui.add_space(14.0);
+                    ui.label(RichText::new(fit(&t.name, 50)).size(20.0).strong().color(TEXT));
+                    ui.label(RichText::new(fit(&t.artists, 60)).size(14.0).color(MUTED));
+                });
+                return;
+            }
+            self.cover_open = false;
+        }
         if self.lyrics_open {
             self.lyrics_full(ui);
             return;
@@ -1190,8 +1489,8 @@ impl App {
                 self.show_home();
             }
             let avail = ui.available_width();
-            let search_w = (avail * 0.46).clamp(240.0, 560.0);
-            ui.add_space(((avail - search_w - 210.0) / 2.0).max(8.0));
+            let search_w = (avail * 0.40).clamp(240.0, 500.0);
+            ui.add_space(((avail - search_w - 130.0) / 2.0).max(8.0));
             let frame = Frame::none()
                 .fill(Color32::from_rgba_unmultiplied(8, 12, 16, 90))
                 .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 56)))
@@ -1201,7 +1500,7 @@ impl App {
                 ui.horizontal(|ui| {
                     { let r = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover()).0; draw_nav_icon(ui.painter(), r.center(), 1, MUTED); }
                     let edit = egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Cari lagu, artis, album, playlist…")
+                        .hint_text("Search songs, artists, podcasts or paste a link")
                         .desired_width(search_w - 64.0)
                         .frame(false)
                         .text_color(TEXT);
@@ -1211,9 +1510,19 @@ impl App {
                 });
             });
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let label = if self.logged_in() { "Terhubung ✓" } else { "Login Spotify" };
-                if pill(ui, label, true) {
-                    if self.cfg_client.trim().is_empty() {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+                ui.painter().circle_filled(rect.center(), 16.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, if resp.hovered() { 52 } else { 34 }));
+                ui.painter().circle_stroke(rect.center(), 16.0,
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 60)));
+                let initial = if self.logged_in() {
+                    self.user_label.chars().nth(14).unwrap_or('O').to_uppercase().to_string()
+                } else { "O".to_string() };
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, initial,
+                    FontId::proportional(13.0), TEXT);
+                let tip = if self.logged_in() { self.user_label.clone() } else { "Login Spotify".to_string() };
+                if resp.on_hover_text(tip).clicked() {
+                    if self.logged_in() || self.cfg_client.trim().is_empty() {
                         self.settings_open = true;
                     } else {
                         self.do_login();
@@ -1236,17 +1545,17 @@ impl App {
             match view {
                 View::Home => {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(greeting()).size(30.0).strong().color(TEXT));
+                        ui.label(RichText::new(greeting()).size(22.0).strong().color(TEXT));
                         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                            for (label, active) in [("Audiobook", false), ("Podcast", false), ("Musik", false), ("Semua", true)] {
-                                let btn = egui::Button::new(RichText::new(label).size(13.0).strong()
+                            for (label, active) in [("Audiobooks", false), ("Podcasts", false), ("Music", false), ("All", true)] {
+                                let btn = egui::Button::new(RichText::new(label).size(12.0).strong()
                                     .color(if active { Color32::BLACK } else { TEXT }))
                                     .fill(if active { Color32::WHITE } else {
                                         Color32::from_rgba_unmultiplied(8, 12, 16, 90)
                                     })
                                     .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 50)))
                                     .rounding(Rounding::same(999.0))
-                                    .min_size(Vec2::new(0.0, 30.0));
+                                    .min_size(Vec2::new(0.0, 26.0));
                                 if ui.add(btn).clicked() && !active {
                                     self.toast("Filter itu belum ada isinya wok, yang jalan baru Musik");
                                 }
@@ -1254,11 +1563,7 @@ impl App {
                             }
                         });
                     });
-                    if !self.logged_in() {
-                        ui.label(RichText::new("Mode demo — login Spotify buat playlist & lagu aslimu.")
-                            .size(13.5).color(MUTED));
-                    }
-                    ui.add_space(14.0);
+ui.add_space(12.0);
                     if self.loading {
                         ui.label(RichText::new("Memuat…").color(MUTED));
                     }
@@ -1267,23 +1572,23 @@ impl App {
                         if i == 0 {
                             self.quick_chips(ui, cards);
                         } else {
-                            ui.add_space(16.0);
-                            ui.label(RichText::new(heading).size(21.0).strong().color(TEXT));
-                            ui.add_space(12.0);
+                            ui.add_space(14.0);
+                            ui.label(RichText::new(heading).size(16.0).strong().color(TEXT));
+                            ui.add_space(10.0);
                             self.card_grid(ui, cards);
                         }
                     }
                 }
                 View::Library | View::Search => {
                     ui.label(RichText::new(if view == View::Library { "Pustaka Kamu" } else { "Cari" })
-                        .size(28.0).strong().color(TEXT));
+                        .size(20.0).strong().color(TEXT));
                     if self.loading {
                         ui.add_space(12.0);
                         ui.label(RichText::new("Memuat…").color(MUTED));
                     }
                     if view == View::Search && !self.search_tracks.is_empty() {
                         ui.add_space(16.0);
-                        ui.label(RichText::new("Lagu").size(20.0).strong().color(TEXT));
+                        ui.label(RichText::new("Lagu").size(16.0).strong().color(TEXT));
                         ui.add_space(8.0);
                         let tracks = self.search_tracks.clone();
                         self.track_rows(ui, &tracks, "");
@@ -1291,12 +1596,12 @@ impl App {
                     let sections = self.sections.clone();
                     for (heading, cards) in &sections {
                         ui.add_space(20.0);
-                        ui.label(RichText::new(heading).size(20.0).strong().color(TEXT));
+                        ui.label(RichText::new(heading).size(16.0).strong().color(TEXT));
                         ui.add_space(12.0);
                         self.card_grid(ui, cards);
                     }
                 }
-                View::Detail => {
+                View::Detail | View::Liked | View::Recents | View::Local => {
                     if self.loading {
                         ui.label(RichText::new("Memuat…").color(MUTED));
                     }
@@ -1404,17 +1709,29 @@ impl App {
         let left = Rect::from_min_size(full.min, Vec2::new(third, full.height()));
         ui.allocate_ui_at_rect(left, |ui| {
             ui.horizontal_centered(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(42.0), Sense::click());
                 let image = self.now.as_ref().map(|t| t.image.clone()).unwrap_or_default();
-                self.cover(ui, rect, &image, 9.0);
+                self.cover(ui, rect, &image, 6.0);
+                if resp.on_hover_text("Cover besar").clicked() && self.now.is_some() {
+                    self.cover_open = !self.cover_open;
+                    self.lyrics_open = false;
+                }
                 ui.add_space(11.0);
                 ui.vertical(|ui| {
                     ui.add_space(5.0);
                     let title = self.now.as_ref().map(|t| t.name.clone()).unwrap_or("Belum ada lagu".into());
                     let artist = self.now.as_ref().map(|t| t.artists.clone()).unwrap_or("Siap diputar".into());
-                    ui.label(RichText::new(fit(&title, 30)).size(14.5).strong().color(TEXT));
-                    ui.label(RichText::new(fit(&artist, 34)).size(12.0).color(MUTED));
+                    ui.label(RichText::new(fit(&title, 30)).size(13.0).strong().color(TEXT));
+                    ui.label(RichText::new(fit(&artist, 34)).size(11.5).color(MUTED));
                 });
+                ui.add_space(8.0);
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, "♥",
+                    FontId::proportional(15.0),
+                    if self.liked_now { Color32::from_rgb(240, 110, 140) } else { MUTED });
+                if resp.on_hover_text("Suka").clicked() {
+                    self.toggle_like();
+                }
             });
         });
         let center = Rect::from_min_size(
@@ -1422,9 +1739,9 @@ impl App {
         ui.allocate_ui_at_rect(center, |ui| {
             ui.vertical_centered(|ui| {
                 ui.horizontal(|ui| {
-                    let total_w = 288.0;
+                    let total_w = 232.0;
                     ui.add_space(((ui.available_width() - total_w) / 2.0).max(0.0));
-                    if toggle_text(ui, "Acak", self.shuffle) {
+                    if icon_toggle(ui, 0, self.shuffle, "Acak") {
                         let state = !self.shuffle;
                         self.player_cmd("PUT", format!("/v1/me/player/shuffle?state={state}"), None);
                     }
@@ -1442,12 +1759,12 @@ impl App {
                         self.player_cmd("POST", "/v1/me/player/next".into(), None);
                     }
                     ui.add_space(12.0);
-                    if toggle_text(ui, "Ulang", self.repeat != "off") {
+                    if icon_toggle(ui, 1, self.repeat != "off", "Ulang") {
                         let state = if self.repeat == "off" { "context" } else { "off" };
                         self.player_cmd("PUT", format!("/v1/me/player/repeat?state={state}"), None);
                     }
                 });
-                ui.add_space(7.0);
+                ui.add_space(3.0);
                 let dur = self.now.as_ref().map(|t| t.duration_ms).unwrap_or(0);
                 let frac = self.seek_drag.unwrap_or_else(|| {
                     if dur > 0 { self.progress_now() as f32 / dur as f32 } else { 0.0 }
@@ -1489,13 +1806,23 @@ impl App {
         ui.allocate_ui_at_rect(right, |ui| {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 let vol = egui::Slider::new(&mut self.volume, 0.0..=100.0).show_value(false);
-                if ui.add_sized(Vec2::new(110.0, 20.0), vol).drag_stopped() {
+                if ui.add_sized(Vec2::new(92.0, 20.0), vol).drag_stopped() {
                     let v = self.volume as u32;
                     self.player_cmd("PUT", format!("/v1/me/player/volume?volume_percent={v}"), None);
                 }
-                ui.label(RichText::new("🔊").size(15.0).color(MUTED));
-                ui.add_space(10.0);
-                if toggle_text(ui, "Lirik", self.lyrics_open) {
+                { let r = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover()).0; draw_volume_icon(ui.painter(), r.center()); }
+                ui.add_space(8.0);
+                if icon_toggle(ui, 4, self.devices_open, "Perangkat Connect") {
+                    self.devices_open = !self.devices_open;
+                    self.queue_open = false;
+                    if self.devices_open { self.load_devices(); }
+                }
+                if icon_toggle(ui, 3, self.queue_open, "Antrean") {
+                    self.queue_open = !self.queue_open;
+                    self.devices_open = false;
+                    if self.queue_open { self.load_queue(); }
+                }
+                if icon_toggle(ui, 2, self.lyrics_open, "Lirik") {
                     self.lyrics_open = !self.lyrics_open;
                     if self.lyrics_open {
                         if let Some(t) = self.now.clone() {
@@ -1504,10 +1831,67 @@ impl App {
                         }
                     }
                 }
-                ui.add_space(6.0);
-                ui.label(RichText::new(fit(&self.user_label, 26)).size(11.0).color(MUTED));
+
             });
         });
+    }
+
+
+    fn side_panels(&mut self, ctx: &egui::Context) {
+        if self.devices_open {
+            let devices = self.devices.clone();
+            let mut transfer: Option<String> = None;
+            egui::Window::new("Perangkat Connect")
+                .collapsible(false).resizable(false)
+                .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -84.0))
+                .frame(glass(225))
+                .show(ctx, |ui| {
+                    ui.set_width(280.0);
+                    if devices.is_empty() {
+                        ui.label(RichText::new("Tidak ada perangkat. Buka Spotify di HP/PC/TV dulu.")
+                            .size(13.0).color(MUTED));
+                    }
+                    for (id, name, kind, active) in &devices {
+                        let label = format!("{}{} · {}", if *active { "● " } else { "" }, name, kind);
+                        if ui.selectable_label(*active, RichText::new(label).size(13.5)
+                            .color(if *active { TEAL } else { TEXT })).clicked() && !id.is_empty() {
+                            transfer = Some(id.clone());
+                        }
+                    }
+                });
+            if let Some(id) = transfer {
+                self.player_cmd("PUT", "/v1/me/player".into(),
+                    Some(json!({ "device_ids": [id], "play": true })));
+                self.devices_open = false;
+            }
+        }
+        if self.queue_open {
+            let queue = self.queue.clone();
+            let mut play: Option<String> = None;
+            egui::Window::new("Antrean")
+                .collapsible(false).resizable(false)
+                .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-16.0, -84.0))
+                .frame(glass(225))
+                .show(ctx, |ui| {
+                    ui.set_width(320.0);
+                    if queue.is_empty() {
+                        ui.label(RichText::new("Antrean kosong / belum ada lagu jalan.")
+                            .size(13.0).color(MUTED));
+                    }
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        for t in queue.iter().take(30) {
+                            let label = format!("{} — {}", fit(&t.name, 30), fit(&t.artists, 24));
+                            if ui.selectable_label(false, RichText::new(label).size(13.0).color(TEXT)).clicked() {
+                                play = Some(t.uri.clone());
+                            }
+                        }
+                    });
+                });
+            if let Some(uri) = play {
+                self.play_track(uri, String::new());
+                self.queue_open = false;
+            }
+        }
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
@@ -1574,6 +1958,12 @@ impl App {
                 });
                 ui.add_space(10.0);
                 ui.label(RichText::new(VERSION).size(11.0).color(MUTED));
+                if !self.update_label.is_empty() {
+                    ui.label(RichText::new(&self.update_label).size(12.0).color(TEAL));
+                }
+                ui.label(RichText::new(
+                    "Equalizer & efek audio tidak ada di Ombak: pemutaran berjalan di perangkat                      Spotify Connect, jadi Ombak tidak memegang audionya. EQ di aplikasi lain                      bekerja karena mereka memutar audio sendiri lewat jalur tidak resmi.")
+                    .size(12.0).color(MUTED));
             });
         if !open {
             self.settings_open = false;
@@ -1596,21 +1986,21 @@ fn toggle_text(ui: &mut egui::Ui, label: &str, on: bool) -> bool {
 }
 
 fn play_button(ui: &mut egui::Ui, playing: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::click());
     let c = rect.center();
-    ui.painter().circle_filled(c, 21.0, Color32::WHITE);
+    ui.painter().circle_filled(c, 18.0, Color32::WHITE);
     if playing {
-        for dx in [-7.0, 3.0] {
+        for dx in [-6.0, 2.5] {
             ui.painter().rect_filled(
-                Rect::from_min_size(Pos2::new(c.x + dx, c.y - 9.0), Vec2::new(4.5, 18.0)),
+                Rect::from_min_size(Pos2::new(c.x + dx, c.y - 7.5), Vec2::new(4.0, 15.0)),
                 Rounding::same(1.5), Color32::BLACK);
         }
     } else {
         ui.painter().add(egui::Shape::convex_polygon(
             vec![
-                Pos2::new(c.x - 6.0, c.y - 10.0),
-                Pos2::new(c.x - 6.0, c.y + 10.0),
-                Pos2::new(c.x + 11.0, c.y),
+                Pos2::new(c.x - 5.0, c.y - 8.5),
+                Pos2::new(c.x - 5.0, c.y + 8.5),
+                Pos2::new(c.x + 9.5, c.y),
             ],
             Color32::BLACK, Stroke::NONE));
     }
@@ -1618,7 +2008,7 @@ fn play_button(ui: &mut egui::Ui, playing: bool) -> bool {
 }
 
 fn skip_button(ui: &mut egui::Ui, next: bool) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
     let c = rect.center();
     let color = if resp.hovered() { TEXT } else { MUTED };
     let dir = if next { 1.0 } else { -1.0 };
@@ -1648,23 +2038,25 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 let full = ui.max_rect();
                 self.paint_background(ui.painter(), full);
-                let margin = 12.0;
-                let player_h = 84.0;
-                let top_h = full.height() - player_h - margin * 2.0;
+                let margin = 10.0;
+                let player_h = 64.0;
+                let top_h = full.height() - player_h - margin * 3.0;
+                let expanded = self.view != View::Home;
+                let side_w = if expanded { 204.0 } else { 60.0 };
                 let rail_rect = Rect::from_min_size(
                     Pos2::new(full.left() + margin, full.top() + margin),
-                    Vec2::new(68.0, top_h));
+                    Vec2::new(side_w, top_h));
                 let main_rect = Rect::from_min_size(
-                    Pos2::new(full.left() + margin + 80.0, full.top() + margin),
-                    Vec2::new(full.width() - margin * 2.0 - 80.0, top_h));
+                    Pos2::new(full.left() + margin * 2.0 + side_w, full.top() + margin),
+                    Vec2::new(full.width() - margin * 3.0 - side_w, top_h));
                 let player_rect = Rect::from_min_size(
                     Pos2::new(full.left() + margin, full.bottom() - margin - player_h),
                     Vec2::new(full.width() - margin * 2.0, player_h));
 
                 ui.allocate_ui_at_rect(rail_rect, |ui| {
-                    glass(120).show(ui, |ui| {
-                        ui.set_min_size(Vec2::new(44.0, top_h - 24.0));
-                        self.rail(ui);
+                    glass(150).show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(side_w - 24.0, top_h - 24.0));
+                        if expanded { self.sidebar(ui); } else { self.rail(ui); }
                     });
                 });
                 ui.allocate_ui_at_rect(main_rect, |ui| {
@@ -1672,7 +2064,7 @@ impl eframe::App for App {
                     self.main_panel(ui);
                 });
                 ui.allocate_ui_at_rect(player_rect, |ui| {
-                    glass(150).show(ui, |ui| {
+                    glass(175).show(ui, |ui| {
                         ui.set_min_size(Vec2::new(player_rect.width() - 24.0, player_h - 24.0));
                         self.player_bar(ui);
                     });
@@ -1680,20 +2072,21 @@ impl eframe::App for App {
             });
 
         self.settings_window(ctx);
+        self.side_panels(ctx);
 
         if let Some((msg, at)) = &self.toast {
             if at.elapsed() < Duration::from_millis(3600) {
                 let msg = msg.clone();
                 egui::Area::new(egui::Id::new("toast"))
-                    .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -112.0))
+                    .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -88.0))
                     .show(ctx, |ui| {
                         Frame::none()
-                            .fill(Color32::from_rgba_unmultiplied(53, 196, 181, 228))
-                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 140)))
-                            .rounding(Rounding::same(999.0))
-                            .inner_margin(egui::Margin::symmetric(20.0, 10.0))
+                            .fill(Color32::from_rgba_unmultiplied(28, 28, 32, 235))
+                            .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 70)))
+                            .rounding(Rounding::same(10.0))
+                            .inner_margin(egui::Margin::symmetric(16.0, 9.0))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(msg).size(14.0).strong().color(TEAL_DARK));
+                                ui.label(RichText::new(msg).size(13.0).color(TEXT));
                             });
                     });
             } else {
@@ -1761,4 +2154,62 @@ fn draw_nav_icon(p: &egui::Painter, c: Pos2, kind: i32, color: Color32) {
                 Stroke::new(3.5, color));
         }
     }
+}
+
+fn icon_toggle(ui: &mut egui::Ui, kind: i32, on: bool, tip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+    let c = rect.center();
+    let color = if on { TEAL } else if resp.hovered() { TEXT } else { MUTED };
+    let stroke = Stroke::new(1.8, color);
+    match kind {
+        0 => { // acak: dua panah silang
+            ui.painter().line_segment([Pos2::new(c.x - 8.0, c.y - 5.0), Pos2::new(c.x + 5.0, c.y + 5.0)], stroke);
+            ui.painter().line_segment([Pos2::new(c.x - 8.0, c.y + 5.0), Pos2::new(c.x + 5.0, c.y - 5.0)], stroke);
+            for dy in [-5.0, 5.0] {
+                ui.painter().add(egui::Shape::convex_polygon(vec![
+                    Pos2::new(c.x + 4.0, c.y + dy - 3.5),
+                    Pos2::new(c.x + 4.0, c.y + dy + 3.5),
+                    Pos2::new(c.x + 10.0, c.y + dy)], color, Stroke::NONE));
+            }
+        }
+        1 => { // ulang: panah melingkar
+            ui.painter().circle_stroke(c, 7.5, stroke);
+            ui.painter().add(egui::Shape::convex_polygon(vec![
+                Pos2::new(c.x + 4.0, c.y - 11.0),
+                Pos2::new(c.x + 11.0, c.y - 6.0),
+                Pos2::new(c.x + 3.0, c.y - 3.5)], color, Stroke::NONE));
+        }
+        3 => { // antrean: daftar
+            for dy in [-7.0, 0.0, 7.0] {
+                ui.painter().circle_filled(Pos2::new(c.x - 8.0, c.y + dy), 1.6, color);
+                ui.painter().line_segment([Pos2::new(c.x - 3.0, c.y + dy), Pos2::new(c.x + 9.0, c.y + dy)], stroke);
+            }
+        }
+        4 => { // perangkat: speaker/layar
+            ui.painter().rect_stroke(
+                Rect::from_min_max(Pos2::new(c.x - 9.0, c.y - 7.0), Pos2::new(c.x + 9.0, c.y + 5.0)),
+                Rounding::same(2.0), stroke);
+            ui.painter().line_segment([Pos2::new(c.x - 4.0, c.y + 9.0), Pos2::new(c.x + 4.0, c.y + 9.0)], stroke);
+        }
+        _ => { // lirik: mic
+            ui.painter().rect_stroke(
+                Rect::from_min_max(Pos2::new(c.x - 3.5, c.y - 10.0), Pos2::new(c.x + 3.5, c.y + 2.0)),
+                Rounding::same(3.5), stroke);
+            ui.painter().line_segment([Pos2::new(c.x, c.y + 2.0), Pos2::new(c.x, c.y + 8.0)], stroke);
+            ui.painter().line_segment([Pos2::new(c.x - 5.0, c.y + 8.0), Pos2::new(c.x + 5.0, c.y + 8.0)], stroke);
+        }
+    }
+    if on {
+        ui.painter().circle_filled(Pos2::new(c.x, rect.bottom() - 2.0), 1.8, TEAL);
+    }
+    resp.on_hover_text(tip).clicked()
+}
+
+fn draw_volume_icon(p: &egui::Painter, c: Pos2) {
+    p.add(egui::Shape::convex_polygon(vec![
+        Pos2::new(c.x - 8.0, c.y - 3.0), Pos2::new(c.x - 4.0, c.y - 3.0),
+        Pos2::new(c.x + 1.0, c.y - 8.0), Pos2::new(c.x + 1.0, c.y + 8.0),
+        Pos2::new(c.x - 4.0, c.y + 3.0), Pos2::new(c.x - 8.0, c.y + 3.0)], MUTED, Stroke::NONE));
+    p.line_segment([Pos2::new(c.x + 4.5, c.y - 4.0), Pos2::new(c.x + 7.0, c.y)], Stroke::new(1.6, MUTED));
+    p.line_segment([Pos2::new(c.x + 7.0, c.y), Pos2::new(c.x + 4.5, c.y + 4.0)], Stroke::new(1.6, MUTED));
 }
