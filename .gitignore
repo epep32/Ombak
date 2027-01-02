@@ -1,2 +1,10 @@
-/target
-/icons
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+android/app/build/
+android/build/
+android/.gradle/
+android/local.properties
+android/app/src/main/assets/public/
+*.log
+.DS_Store

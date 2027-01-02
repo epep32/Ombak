@@ -1,0 +1,22 @@
+{
+  "appId": "id.epep32.ombak",
+  "appName": "Ombak",
+  "webDir": "www",
+  "server": {
+    "androidScheme": "https",
+    "allowNavigation": [
+      "lrclib.net",
+      "api.spotify.com",
+      "accounts.spotify.com",
+      "sdk.scdn.co",
+      "i.scdn.co",
+      "*.scdn.co"
+    ]
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  },
+  "backgroundColor": "#07090c"
+}
